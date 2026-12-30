@@ -1,0 +1,24 @@
+{
+  "name": "rugshield-402",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-12-30",
+  "compatibility_flags": ["nodejs_compat"],
+  "account_id": "399816be9d4332789f68c30dfb87f390",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true
+  },
+  "kv_namespaces": [
+    {
+      "binding": "FUNNEL_KV",
+      "id": "31ded3e046524abf920e1f42edabf290"
+    }
+  ],
+  "vars": {
+    "SERVICE_NAME": "rugshield-402",
+    "ENVIRONMENT": "production",
+    "MERCHANT_ADDRESS": "0x80E0Ae84679b7f11bE171DaADd492FBECf628cd6",
+    "SOLANA_MERCHANT_ADDRESS": "9wuMysgXwNhtQeqJgGByAiMYc4EjzZ5wUSmnjrrt3ffh",
+    "CHAIN_ID": "8453"
+  }
+}

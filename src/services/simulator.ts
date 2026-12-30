@@ -30,6 +30,7 @@ export async function scanToken(params: ScanRequest, dependencies: { client?: ty
   const selectors = ["44337666", "815f949a", "c9567bf9", "d65377bf", "851bf54e"];
   if (selectors.some(selector => bytecode.toLowerCase().includes(selector))) riskFactors.push("BYTECODE_SELECTOR_HEURISTIC_REQUIRES_MANUAL_REVIEW");
   let liquidity: number | null = null;
+  let liquidityProvider = "DexScreener";
   const pools: { address: string; dex: string; liquidity_usd: number }[] = [];
   try {
     const response = await request(`https://api.dexscreener.com/latest/dex/tokens/${encodeURIComponent(token)}`, { signal: AbortSignal.timeout(5000) });
@@ -50,6 +51,21 @@ export async function scanToken(params: ScanRequest, dependencies: { client?: ty
       }
     }
   } catch { /* Upstream failure does not establish zero liquidity or trading safety. */ }
+  if (liquidity === null && !dependencies.fetch) {
+    try {
+      const hpRes = await request(`https://api.honeypot.is/v2/IsHoneypot?address=${encodeURIComponent(token)}&chainID=8453`, { signal: AbortSignal.timeout(5000) });
+      if (hpRes.ok) {
+        const hp: any = await hpRes.json();
+        const hpLiq = Number(hp?.pair?.liquidity);
+        const hpPairAddr = hp?.pair?.pair?.address;
+        if (typeof hpPairAddr === "string" && /^0x[0-9a-fA-F]{40}$/.test(hpPairAddr) && Number.isFinite(hpLiq) && hpLiq >= 0) {
+          pools.push({ address: hpPairAddr, dex: String(hp?.pair?.pair?.type || "base-dex"), liquidity_usd: Number(hpLiq.toFixed(2)) });
+          liquidity = Number(hpLiq.toFixed(2));
+          liquidityProvider = "Honeypot.is";
+        }
+      }
+    } catch {}
+  }
   if (liquidity === null) riskFactors.push("LIQUIDITY_PROVIDER_UNAVAILABLE");
   const simulation = params.simulate_sell === false ? null : await (dependencies.simulate ?? simulateBuySell)(token, blockNumber, { client });
   if (!simulation || simulation.status !== "passed") riskFactors.push(simulation?.reason || "BUY_SELL_EXECUTION_NOT_SIMULATED");
@@ -61,7 +77,7 @@ export async function scanToken(params: ScanRequest, dependencies: { client?: ty
     risk_factors: riskFactors, recommendation: completed ? "SELL_EXECUTED_IN_SCOPED_SIMULATION" : "INCONCLUSIVE_REQUIRES_SWAP_SIMULATION",
     simulation_status: params.simulate_sell === false ? "not_requested" : simulation?.status || "inconclusive",
     attestation: null, platform: "Unverified", in_bonding_curve: null,
-    evidence: { rpc: { chain_id: chainId, block_number: blockNumber.toString(), methods: ["eth_getCode", "eth_call"], total_supply_raw: supply.toString() }, liquidity: { provider: "DexScreener", status: liquidity === null ? "unavailable" : "observed", pools }, simulation: simulation?.evidence || { requested: false, executed: false } },
+    evidence: { rpc: { chain_id: chainId, block_number: blockNumber.toString(), methods: ["eth_getCode", "eth_call"], total_supply_raw: supply.toString() }, liquidity: { provider: liquidityProvider, status: liquidity === null ? "unavailable" : "observed", pools }, simulation: simulation?.evidence || { requested: false, executed: false } },
     timestamp: Math.floor(Date.now() / 1000),
   };
 }

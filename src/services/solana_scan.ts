@@ -4,8 +4,9 @@ const TOKEN_PROGRAMS = new Set([
   "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
   "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
 ]);
-const DEFAULT_RPCS = ["https://api.mainnet-beta.solana.com", "https://solana-rpc.publicnode.com"];
+const DEFAULT_RPCS = ["https://solana-rpc.publicnode.com", "https://solana.publicnode.com", "https://api.mainnet-beta.solana.com"];
 const MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+const verifiedGenesisByRpc = new Set<string>();
 
 export async function querySolanaRpc(method: string, params: unknown[], request: typeof fetch = fetch) {
   const urls = [...new Set(process.env.SOLANA_RPC_URLS?.split(",").map(x => x.trim()).filter(Boolean) || DEFAULT_RPCS)];
@@ -18,7 +19,11 @@ export async function querySolanaRpc(method: string, params: unknown[], request:
         if (data.error || !Object.hasOwn(data, "result")) throw new Error("RPC request failed");
         return data.result;
       };
-      if (await call("getGenesisHash", []) !== MAINNET_GENESIS) continue;
+      const cacheGenesis = request === fetch;
+      if (!cacheGenesis || !verifiedGenesisByRpc.has(url)) {
+        if (await call("getGenesisHash", []) !== MAINNET_GENESIS) continue;
+        if (cacheGenesis) verifiedGenesisByRpc.add(url);
+      }
       const result = await call(method, params);
       return { result, provider: new URL(url).origin };
     } catch { /* Continue to next mainnet provider. */ }
@@ -53,8 +58,12 @@ export async function scanSolanaToken(
   let source = "";
   for (const rpc of rpcUrls) {
     try {
-      const genesisResponse = await request(rpc, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: "genesis", method: "getGenesisHash", params: [] }), signal: AbortSignal.timeout(8000) });
-      if (!genesisResponse.ok || (await genesisResponse.json() as any).result !== MAINNET_GENESIS) continue;
+      const cacheGenesis = request === fetch && !options.rpcUrls;
+      if (!cacheGenesis || !verifiedGenesisByRpc.has(rpc)) {
+        const genesisResponse = await request(rpc, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: "genesis", method: "getGenesisHash", params: [] }), signal: AbortSignal.timeout(8000) });
+        if (!genesisResponse.ok || (await genesisResponse.json() as any).result !== MAINNET_GENESIS) continue;
+        if (cacheGenesis) verifiedGenesisByRpc.add(rpc);
+      }
       const response = await request(rpc, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: "scan", method: "getAccountInfo", params: [token, { encoding: "jsonParsed", commitment: "confirmed" }] }),
@@ -92,6 +101,8 @@ export async function scanSolanaToken(
   }
   const info = account.data.parsed.info;
   let liquidityUsd: number | null = null;
+  let liquidityProvider = "DexScreener";
+  let symbol: string | null = null;
   const pools: { address: string; dex: string; liquidity_usd: number }[] = [];
   try {
     const response = await request(`https://api.dexscreener.com/latest/dex/tokens/${encodeURIComponent(token)}`, { signal: AbortSignal.timeout(5000) });
@@ -104,6 +115,9 @@ export async function scanSolanaToken(
           if (pair.chainId !== "solana" || (pair.baseToken?.address !== token && pair.quoteToken?.address !== token) ||
               typeof pair.pairAddress !== "string" || seen.has(pair.pairAddress) || typeof pair.liquidity?.usd !== "number" ||
               !Number.isFinite(pair.liquidity.usd) || pair.liquidity.usd < 0) continue;
+          if (!symbol && pair.baseToken?.address === token && typeof pair.baseToken?.symbol === "string") {
+            symbol = pair.baseToken.symbol;
+          }
           seen.add(pair.pairAddress);
           pools.push({ address: pair.pairAddress, dex: String(pair.dexId || "unknown"), liquidity_usd: pair.liquidity.usd });
         }
@@ -111,14 +125,40 @@ export async function scanSolanaToken(
       }
     }
   } catch { /* Mint evidence remains usable; liquidity stays unknown, not zero. */ }
+  if (liquidityUsd === null && !options.fetch) {
+    try {
+      const rayRes = await request(`https://api-v3.raydium.io/pools/info/mint?mint1=${encodeURIComponent(token)}&poolType=all&poolSortField=liquidity&sortType=desc&pageSize=10&page=1`, { signal: AbortSignal.timeout(5000) });
+      if (rayRes.ok) {
+        const rd: any = await rayRes.json();
+        const rows = Array.isArray(rd?.data?.data) ? rd.data.data : [];
+        const seen = new Set<string>();
+        for (const p of rows) {
+          const tvl = Number(p?.tvl);
+          if (typeof p?.id !== "string" || seen.has(p.id) || !Number.isFinite(tvl) || tvl < 0) continue;
+          seen.add(p.id);
+          if (!symbol) {
+            if (p?.mintA?.address === token && p?.mintA?.symbol) symbol = String(p.mintA.symbol);
+            else if (p?.mintB?.address === token && p?.mintB?.symbol) symbol = String(p.mintB.symbol);
+          }
+          pools.push({ address: p.id, dex: "raydium", liquidity_usd: Number(tvl.toFixed(2)) });
+        }
+        if (pools.length > 0) {
+          liquidityUsd = Number(pools.reduce((s, x) => s + x.liquidity_usd, 0).toFixed(2));
+          liquidityProvider = "Raydium V3";
+        }
+      }
+    } catch {}
+  }
   return {
     status: "success", chain: "solana", network: CONFIG.solanaNetwork, token_address: token,
+    ...(symbol ? { symbol } : {}),
     is_honeypot: null, buy_tax_bps: null, sell_tax_bps: null,
     mint_authority_revoked: info.mintAuthority === null, freeze_authority_revoked: info.freezeAuthority === null,
     decimals: info.decimals, supply: info.supply, liquidity_usd: liquidityUsd,
     simulation_status: "not_performed", verdict: "INCONCLUSIVE_REQUIRES_SWAP_SIMULATION",
+    recommendation: "INCONCLUSIVE_REQUIRES_SWAP_SIMULATION",
     risk_factors: ["BUY_SELL_EXECUTION_NOT_SIMULATED", ...(info.mintAuthority === null ? [] : ["MINT_AUTHORITY_ACTIVE"]), ...(info.freezeAuthority === null ? [] : ["FREEZE_AUTHORITY_ACTIVE"])],
-    evidence: { mint: { provider: source, method: "getAccountInfo", commitment: "confirmed", slot: contextSlot, owner: account.owner }, liquidity: { provider: "DexScreener", status: liquidityUsd === null ? "unavailable" : "observed", pools } },
+    evidence: { mint: { provider: source, method: "getAccountInfo", commitment: "confirmed", slot: contextSlot, owner: account.owner }, liquidity: { provider: liquidityProvider, status: liquidityUsd === null ? "unavailable" : "observed", pools } },
     timestamp: Math.floor(Date.now() / 1000),
   };
 }
